@@ -1,11 +1,11 @@
 package com.example.yanpaMarket_backend.auction.scheduler;
 
+import com.example.yanpaMarket_backend.auction.realtime.AuctionBroadcaster;
 import com.example.yanpaMarket_backend.auction.service.AuctionCloseService;
 import com.example.yanpaMarket_backend.auction.service.AuctionCloseService.CloseResult;
 import com.example.yanpaMarket_backend.common.time.AuctionClock;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
-import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -15,7 +15,7 @@ import org.springframework.stereotype.Component;
  *   - @Scheduled(fixedDelay=10000): 이전 실행 완료 후 10초 뒤 재실행.
  *   - 종료 전이(트랜잭션)는 AuctionCloseService에 위임 → 커밋 후 결과를 받아 send.
  *     → self-invocation으로 인한 트랜잭션 프록시 누락 문제를 구조적으로 방지.
- *   - messagingTemplate.convertAndSend: "/topic/auction/{publicId}" 구독자에게 AUCTION_ENDED 전송.
+ *   - broadcaster.broadcast: "/topic/auction/{publicId}" 구독자에게 AUCTION_ENDED 전송(내 서버 즉시 + 다른 서버는 Redis 중계).
  * [연결]
  *   - AuctionCloseService.closeExpiredWithDestination()이 트랜잭션 커밋까지 완료.
  *   - @EnableScheduling은 YanpaMarketBackendApplication에 선언.
@@ -54,7 +54,7 @@ import org.springframework.stereotype.Component;
 public class AuctionCloseScheduler {
 
     private final AuctionCloseService auctionCloseService;
-    private final SimpMessagingTemplate messagingTemplate;
+    private final AuctionBroadcaster broadcaster;
     // [판정 시각] 경매 판정 시각은 AuctionClock 한 곳에서 받는다. 서버 증설 시 구현체만 바꾸기 위해서다.
     private final AuctionClock auctionClock;
 
@@ -94,7 +94,7 @@ public class AuctionCloseScheduler {
         // [커밋 후 broadcast] 위 메서드가 "반환된 시점 = 커밋 완료"다.
         //   롤백되면 예외가 전파되어 이 루프에 도달하지 않는다. BidService와 동일한 원칙.
         for (CloseResult result : results) {
-            messagingTemplate.convertAndSend(
+            broadcaster.broadcast(
                     "/topic/auction/" + result.auctionPublicId(), result.message());
         }
     }

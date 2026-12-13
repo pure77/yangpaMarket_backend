@@ -18,7 +18,8 @@ import org.springframework.web.socket.config.annotation.WebSocketMessageBrokerCo
  *
  * [이 프로젝트의 구조] — 쓰기는 REST, 전파만 WebSocket
  *   입찰 넣기 : POST /api/v1/auctions/{id}/bids → BidController → BidService (인증·검증·트랜잭션)
- *   입찰 전파 : BidService가 커밋 후 SimpMessagingTemplate.convertAndSend("/topic/auction/{id}")
+ *   입찰 전파 : BidService가 커밋 후 AuctionBroadcaster.broadcast("/topic/auction/{id}")
+ *              (내부에서 SimpMessagingTemplate.convertAndSend + Redis 중계)
  *              → SimpleBroker → 그 경매를 구독 중인 모든 브라우저
  *   경매 종료 : AuctionCloseScheduler(10초 주기)가 같은 topic으로 AUCTION_ENDED 발행
  *
@@ -37,8 +38,8 @@ import org.springframework.web.socket.config.annotation.WebSocketMessageBrokerCo
 //        StompSubProtocolHandler(WebSocket 프레임 ↔ STOMP 프레임 변환),
 //        SimpAnnotationMethodMessageHandler(@MessageMapping 라우팅),
 //        SimpleBrokerMessageHandler(구독자 관리 + fan-out),
-//        그리고 BidService가 주입받아 쓰는 SimpMessagingTemplate 빈.
-// [주의] 이 줄을 지우면 SimpMessagingTemplate 빈이 사라져 BidService 주입 실패 → 부팅 자체가 안 된다.
+//        그리고 BidService가 주입받아 쓰는 SimpMessagingTemplate 빈(AuctionBroadcaster가 주입받는다).
+// [주의] 이 줄을 지우면 SimpMessagingTemplate 빈이 사라져 AuctionBroadcaster 주입 실패 → 부팅 자체가 안 된다.
 @EnableWebSocketMessageBroker
 // [왜 이 인터페이스를 구현하나]
 //   @EnableWebSocketMessageBroker가 만들어주는 기본 설정에는 딱 두 가지가 비어 있다.
@@ -109,10 +110,12 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
         //        - 서버를 재시작하면 구독 정보가 전부 날아간다.
         //        - 서버를 2대로 늘리면 1번 서버의 구독자는 2번 서버가 보낸 메시지를 못 받는다.
         //          구독자 Map이 각 JVM 안에만 있기 때문. (메시지 영속성·재전송·ack도 없다)
-        //        → 스케일아웃의 같은 계열 한계다. 락은 2단계(DistributedBidLock, Redisson)에서 해결됐고,
-        //          이 항목(서버 간 메시지 전파)은 3단계 몫이다. 브로커는 enableStompBrokerRelay
-        //          (RabbitMQ/ActiveMQ)나 Redis Pub/Sub 등으로 교체한다. MVP 단계에서는 외부 인프라 없이
-        //          바로 도는 쪽을 택했다.
+        //        → 서버 간 전파는 3단계에서 AuctionBroadcaster(로컬 전송 + Redis RTopic 중계)로 해결했다.
+        //          SimpleBroker는 그대로 두고, 다른 서버가 보낸 메시지를 각 서버가 자기 구독자에게 다시 뿌린다.
+        //        [남은 한계] 보관·재전송·ack는 여전히 없다. 끊긴 동안 놓친 메시지는 서버가 되살려주지 않고,
+        //          프론트의 마감 확인·버전 검사(spec 5장)가 REST 재조회로 화면을 회복한다.
+        //        [setPreservePublishOrder] 켜지 않았다. 순서 테스트(Task 2)에서 수신 순서가 유지됐고,
+        //          어긋나도 프론트가 version으로 옛 메시지를 버린다(spec 4-5).
         registry.enableSimpleBroker("/topic");
 
         // [무엇] 클라이언트가 SEND한 메시지 중 /app 으로 시작하는 것은 브로커로 직행시키지 않고

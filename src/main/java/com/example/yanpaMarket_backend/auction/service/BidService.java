@@ -11,6 +11,7 @@ import com.example.yanpaMarket_backend.auction.dto.BidUpdateMessage;
 import com.example.yanpaMarket_backend.auction.precheck.BidPriceGuard;
 import com.example.yanpaMarket_backend.auction.precheck.BidPriceSnapshot;
 import com.example.yanpaMarket_backend.auction.precheck.PrecheckResult;
+import com.example.yanpaMarket_backend.auction.realtime.AuctionBroadcaster;
 import com.example.yanpaMarket_backend.auction.repository.AuctionRepository;
 import com.example.yanpaMarket_backend.auction.repository.BidRepository;
 import com.example.yanpaMarket_backend.common.time.AuctionClock;
@@ -31,7 +32,6 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
-import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -67,7 +67,8 @@ public class BidService {
     // [캐시된 사용자 조회] placeBid의 락 밖 사용자 조회 전용. CacheConfig / UserLookupService 참고.
     private final UserLookupService userLookupService;
     private final BidLock bidLock;
-    private final SimpMessagingTemplate messagingTemplate;
+    // [실시간 전파] 내 서버 구독자 + Redis 중계. 서버 1대 모드면 로컬 전송만 한다(AuctionBroadcaster 참고).
+    private final AuctionBroadcaster broadcaster;
     // [주입] TransactionTemplate은 Spring Boot가 자동 등록해주는 빈이다.
     //   spring-boot-transaction의 TransactionAutoConfiguration 안에
     //   TransactionTemplateConfiguration이 있고, 거기에
@@ -143,8 +144,10 @@ public class BidService {
                 //   프론트는 currentBid를 무조건 대입하므로 화면 현재가가 잠시 역행한다(DB는 정확).
                 //   락 안에서 보내면 경매별로 전송 순서가 직렬화된다.
                 //   임계구역이 조금 길어지지만 SimpleBroker는 인메모리라 비용이 작다.
-                //   → 외부 브로커(RabbitMQ 등)로 전환하면 이 판단을 다시 해야 한다(네트워크 I/O가 됨).
-                messagingTemplate.convertAndSend(
+                //   → 서버 간 전파는 3단계에서 Redis Pub/Sub으로 해결했다. broadcast()는 로컬 전송 후
+                //     중계를 대기열에 넣기만 하고 바로 리턴하므로(Redis를 기다리지 않음) 락 안 시간이 늘지 않는다.
+                //     서버를 넘는 순서는 프론트 version 비교가 지킨다(spec 4-1).
+                broadcaster.broadcast(
                         "/topic/auction/" + auctionPublicId,
                         BidUpdateMessage.of(p.currentPrice(), p.bidCount(), p.remainingTime(), maskedBidder,
                                 p.version(), p.bidPublicId(), p.createdAt()));
