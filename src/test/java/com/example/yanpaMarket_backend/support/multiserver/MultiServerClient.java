@@ -37,10 +37,17 @@ public final class MultiServerClient implements AutoCloseable {
     public record BidResult(int status, String code, Long currentPrice, Long minimumBid) {
     }
 
-    /** 구독자 한 명: 어느 서버에 붙었는지, 받은 입찰 갱신 가격들, 받은 종료 메시지 수. */
+    /**
+     * 받은 BID_UPDATE 한 건: 현재가와 메시지의 version(커밋된 경매 버전).
+     * [왜 version] 서버를 넘는 순서는 보장하지 않으므로(spec 4-1) "버전이 가장 높은 메시지 = 최종 입찰가"로 최종 상태를 검사한다.
+     */
+    public record ReceivedBid(long price, int version) {
+    }
+
+    /** 구독자 한 명: 어느 서버에 붙었는지, 받은 입찰 갱신(가격+버전)들, 받은 종료 메시지 수. */
     public static final class Subscriber {
         private final String server;
-        private final List<Long> bidUpdatePrices = new CopyOnWriteArrayList<>();
+        private final List<ReceivedBid> bidUpdates = new CopyOnWriteArrayList<>();
         private final AtomicInteger auctionEnded = new AtomicInteger();
         // [왜 오류를 센다] 메시지 누락 수를 셀 때 파싱 실패·연결 끊김이 "못 받음"으로 묻히면 안 된다. 오류는 따로 센다.
         private final AtomicInteger errors = new AtomicInteger();
@@ -53,8 +60,14 @@ public final class MultiServerClient implements AutoCloseable {
             return server;
         }
 
+        /** 받은 순서대로의 입찰 갱신(가격+버전). */
+        public List<ReceivedBid> bidUpdates() {
+            return List.copyOf(bidUpdates);
+        }
+
+        /** 받은 순서대로의 가격만(기존 호출부 호환). */
         public List<Long> bidUpdatePrices() {
-            return List.copyOf(bidUpdatePrices);
+            return bidUpdates.stream().map(ReceivedBid::price).toList();
         }
 
         public int auctionEndedCount() {
@@ -158,7 +171,7 @@ public final class MultiServerClient implements AutoCloseable {
                     String type = node.path("type").asText();
                     if ("BID_UPDATE".equals(type)) {
                         long price = node.path("currentPrice").asLong();
-                        subscriber.bidUpdatePrices.add(price);
+                        subscriber.bidUpdates.add(new ReceivedBid(price, node.path("version").asInt()));
                         onBidUpdate.accept(price);
                     } else if ("AUCTION_ENDED".equals(type)) {
                         subscriber.auctionEnded.incrementAndGet();

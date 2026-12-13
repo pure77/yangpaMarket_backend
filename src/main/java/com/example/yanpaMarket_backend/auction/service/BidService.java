@@ -11,6 +11,7 @@ import com.example.yanpaMarket_backend.auction.dto.BidUpdateMessage;
 import com.example.yanpaMarket_backend.auction.precheck.BidPriceGuard;
 import com.example.yanpaMarket_backend.auction.precheck.BidPriceSnapshot;
 import com.example.yanpaMarket_backend.auction.precheck.PrecheckResult;
+import com.example.yanpaMarket_backend.auction.realtime.AuctionBroadcaster;
 import com.example.yanpaMarket_backend.auction.repository.AuctionRepository;
 import com.example.yanpaMarket_backend.auction.repository.BidRepository;
 import com.example.yanpaMarket_backend.common.time.AuctionClock;
@@ -31,7 +32,6 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
-import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -67,14 +67,15 @@ public class BidService {
     // [캐시된 사용자 조회] placeBid의 락 밖 사용자 조회 전용. CacheConfig / UserLookupService 참고.
     private final UserLookupService userLookupService;
     private final BidLock bidLock;
-    private final SimpMessagingTemplate messagingTemplate;
+    // [실시간 전파] 내 서버 구독자 + Redis 중계. 서버 1대 모드면 로컬 전송만 한다(AuctionBroadcaster 참고).
+    private final AuctionBroadcaster broadcaster;
     // [주입] TransactionTemplate은 Spring Boot가 자동 등록해주는 빈이다.
     //   spring-boot-transaction의 TransactionAutoConfiguration 안에
     //   TransactionTemplateConfiguration이 있고, 거기에
     //     @ConditionalOnSingleCandidate(PlatformTransactionManager.class)
     //     @Bean @ConditionalOnMissingBean TransactionTemplate transactionTemplate(PlatformTransactionManager)
     //   가 선언돼 있다. 즉 직접 조립할 필요가 없어 BidController와 동일하게
-    //   @RequiredArgsConstructor로 주입만 받는다. (SimpMessagingTemplate과 같은 상황)
+    //   @RequiredArgsConstructor로 주입만 받는다.
     // [조건] 트랜잭션 매니저가 "정확히 하나"일 때만 자동 등록된다. DB를 2개 이상 써서
     //   매니저가 여러 개가 되면 이 자동 설정이 꺼지므로 @Bean으로 직접 만들거나 @Qualifier로 지정할 것.
     private final TransactionTemplate transactionTemplate;
@@ -143,10 +144,13 @@ public class BidService {
                 //   프론트는 currentBid를 무조건 대입하므로 화면 현재가가 잠시 역행한다(DB는 정확).
                 //   락 안에서 보내면 경매별로 전송 순서가 직렬화된다.
                 //   임계구역이 조금 길어지지만 SimpleBroker는 인메모리라 비용이 작다.
-                //   → 외부 브로커(RabbitMQ 등)로 전환하면 이 판단을 다시 해야 한다(네트워크 I/O가 됨).
-                messagingTemplate.convertAndSend(
+                //   → 서버 간 전파는 3단계에서 Redis Pub/Sub으로 해결했다. broadcast()는 로컬 전송 후
+                //     중계를 대기열에 넣기만 하고 바로 리턴하므로(Redis를 기다리지 않음) 락 안 시간이 늘지 않는다.
+                //     서버를 넘는 순서는 프론트 version 비교가 지킨다(spec 4-1).
+                broadcaster.broadcast(
                         "/topic/auction/" + auctionPublicId,
-                        BidUpdateMessage.of(p.currentPrice(), p.bidCount(), p.remainingTime(), maskedBidder));
+                        BidUpdateMessage.of(p.currentPrice(), p.bidCount(), p.remainingTime(), maskedBidder,
+                                p.version(), p.bidPublicId(), p.createdAt()));
                 return p;
             });
         } catch (OptimisticLockingFailureException e) {
@@ -159,7 +163,8 @@ public class BidService {
         }
 
         return BidResponse.of(
-                placed.bidPublicId(), placed.amount(), placed.currentPrice(), placed.bidCount(), placed.createdAt());
+                placed.bidPublicId(), placed.amount(), placed.currentPrice(), placed.bidCount(), placed.createdAt(),
+                placed.version());
     }
 
     /**
@@ -182,6 +187,9 @@ public class BidService {
         //   가격/카운트 갱신(placeBid) → INSERT로 PK 생성(save) → 그 PK를 경매에 반영(assignHighestBid).
         Bid bid = bidRepository.save(Bid.create(auctionId, bidderUserId, amount, now));
         auction.assignHighestBid(bid.getId());
+        // [왜 flush] 메시지·응답에 커밋될 version을 담기 위해서다. flush 전에는 엔티티 version이 아직 옛 값이다.
+        //   flush로 UPDATE가 이 트랜잭션 안에서 실행되고 version이 1 오른다. 커밋 시점에 더 쓸 게 없어 정확히 1만 오른다.
+        auctionRepository.flush();
         // auctionRepository.save(auction)이 없는 것도 의도적 — auction은 영속 상태라
         // JPA dirty checking이 커밋 시점에 UPDATE를 자동 생성한다.
 
@@ -191,7 +199,7 @@ public class BidService {
                 auction.getCurrentPrice(), auction.getMinimumBidIncrement(), auction.getSellerUserId(), auction.getEndAt());
         return new PlacedBid(
                 bid.getPublicId(), amount, auction.getCurrentPrice(), auction.getBidCount(), bid.getCreatedAt(), remaining,
-                priceSnapshot);
+                priceSnapshot, auction.getVersion());
     }
 
     /**
@@ -230,6 +238,6 @@ public class BidService {
      */
     private record PlacedBid(
             String bidPublicId, long amount, long currentPrice, int bidCount, LocalDateTime createdAt, long remainingTime,
-            BidPriceSnapshot priceSnapshot) {
+            BidPriceSnapshot priceSnapshot, int version) {
     }
 }

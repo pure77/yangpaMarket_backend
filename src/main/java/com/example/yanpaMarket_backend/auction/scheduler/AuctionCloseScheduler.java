@@ -1,11 +1,11 @@
 package com.example.yanpaMarket_backend.auction.scheduler;
 
+import com.example.yanpaMarket_backend.auction.realtime.AuctionBroadcaster;
 import com.example.yanpaMarket_backend.auction.service.AuctionCloseService;
 import com.example.yanpaMarket_backend.auction.service.AuctionCloseService.CloseResult;
 import com.example.yanpaMarket_backend.common.time.AuctionClock;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
-import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -15,7 +15,7 @@ import org.springframework.stereotype.Component;
  *   - @Scheduled(fixedDelay=10000): 이전 실행 완료 후 10초 뒤 재실행.
  *   - 종료 전이(트랜잭션)는 AuctionCloseService에 위임 → 커밋 후 결과를 받아 send.
  *     → self-invocation으로 인한 트랜잭션 프록시 누락 문제를 구조적으로 방지.
- *   - messagingTemplate.convertAndSend: "/topic/auction/{publicId}" 구독자에게 AUCTION_ENDED 전송.
+ *   - broadcaster.broadcast: "/topic/auction/{publicId}" 구독자에게 AUCTION_ENDED 전송(내 서버 즉시 + 다른 서버는 Redis 중계).
  * [연결]
  *   - AuctionCloseService.closeExpiredWithDestination()이 트랜잭션 커밋까지 완료.
  *   - @EnableScheduling은 YanpaMarketBackendApplication에 선언.
@@ -39,10 +39,11 @@ import org.springframework.stereotype.Component;
  *   - 로깅: AuctionCloseService가 대상/종료/보류 건수를 남긴다(할 일이 없는 주기는 조용히 넘어간다).
  *
  * [알려진 한계 — 미수정]
- *   1) 서버 2대면 중복 실행: 각 서버가 스케줄러를 돌린다. @Version이 DB 이중 수정은 막지만
- *      broadcast는 두 번 나갈 수 있다. ShedLock 같은 분산 스케줄러 락 필요.
- *      → 입찰 락의 서버 간 문제는 2단계(DistributedBidLock)에서 해결됐다. 이 항목은 3단계에서
- *        SimpleBroker 한계와 함께 해결한다.
+ *   1) 서버 2대면 각 서버가 스케줄러를 돌린다. 그래도 종료·broadcast는 한 번만 일어난다:
+ *      늦은 쪽은 status 재확인(closeOne)에서 null을 받거나 @Version 충돌로 건너뛴다.
+ *      (서버 2대 재현 테스트 상황 3: 종료 메시지 총 1회 — B 구독자 1회, A 구독자 0회)
+ *      남은 문제는 broadcast가 "처리한 서버의 구독자"에게만 간다는 것(SimpleBroker 한계) → 3단계 Pub/Sub.
+ *      결제 등 트랜잭션 밖 부수효과가 생기면 ShedLock 도입을 다시 검토한다.
  *   2) 종료 1건당 쿼리 3번(경매/입찰/낙찰자 조회). 건별 트랜잭션이라 배치 선조회로 줄이기 어렵다
  *      — 선조회한 낙찰 정보는 그 사이 새 입찰이 들어오면 낡은 값이 되기 때문이다.
  *      다만 여기서 N은 "10초 안에 만료된 경매 수"라 보통 0~수 건이고 전부 PK 조회다.
@@ -53,7 +54,7 @@ import org.springframework.stereotype.Component;
 public class AuctionCloseScheduler {
 
     private final AuctionCloseService auctionCloseService;
-    private final SimpMessagingTemplate messagingTemplate;
+    private final AuctionBroadcaster broadcaster;
     // [판정 시각] 경매 판정 시각은 AuctionClock 한 곳에서 받는다. 서버 증설 시 구현체만 바꾸기 위해서다.
     private final AuctionClock auctionClock;
 
@@ -93,7 +94,7 @@ public class AuctionCloseScheduler {
         // [커밋 후 broadcast] 위 메서드가 "반환된 시점 = 커밋 완료"다.
         //   롤백되면 예외가 전파되어 이 루프에 도달하지 않는다. BidService와 동일한 원칙.
         for (CloseResult result : results) {
-            messagingTemplate.convertAndSend(
+            broadcaster.broadcast(
                     "/topic/auction/" + result.auctionPublicId(), result.message());
         }
     }

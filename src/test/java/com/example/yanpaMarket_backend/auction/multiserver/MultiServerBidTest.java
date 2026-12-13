@@ -12,7 +12,9 @@ import com.example.yanpaMarket_backend.auction.precheck.GuardStats;
 import com.example.yanpaMarket_backend.auction.precheck.RedisBidPriceGuard;
 import com.example.yanpaMarket_backend.auction.repository.AuctionRepository;
 import com.example.yanpaMarket_backend.auction.repository.BidRepository;
+import com.example.yanpaMarket_backend.support.multiserver.MultiServerClient.ReceivedBid;
 import com.example.yanpaMarket_backend.support.multiserver.MultiServerClient.Subscriber;
+import static java.util.Comparator.comparingInt;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.TreeMap;
@@ -68,7 +70,7 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
  * [검사 두 종류]
  *   항상 엄격: 지금도 반드시 지켜져야 하는 것(정합성, 에러 0건, 자기 서버 메시지 수신). 어기면 실패.
  *   목표: 2·3단계에서 이룰 것. 상황별 Gate가 OBSERVE면 "알려진 미해결"로 기록만, STRICT면 실패.
- *   → 2단계(분산 락) 완료 시 SCENARIO_1_GATE, 3단계(서버 간 전파·스케줄러 중복 방지) 완료 시 SCENARIO_2/3_GATE를 STRICT로 바꾼다.
+ *   → 2단계(분산 락) 완료 시 SCENARIO_1_GATE, 3단계(서버 간 전파) 완료 시 SCENARIO_2/3_GATE를 STRICT로 바꾼다(3단계 완료: 모두 STRICT).
  * 설계: docs/superpowers/specs/2026-10-30-multi-server-test-design.md (루트 저장소)
  */
 @EnabledIfSystemProperty(named = "multiserver", matches = "true")
@@ -78,8 +80,8 @@ class MultiServerBidTest extends RedisTestSupport {
     enum Gate { OBSERVE, STRICT }
 
     private static final Gate SCENARIO_1_GATE = Gate.STRICT;  // 2단계(분산 락) 완료 — 409 0건이어야 한다
-    private static final Gate SCENARIO_2_GATE = Gate.OBSERVE; // 3단계(서버 간 전파) 완료 시 STRICT
-    private static final Gate SCENARIO_3_GATE = Gate.OBSERVE; // 3단계(스케줄러 중복 방지) 완료 시 STRICT
+    private static final Gate SCENARIO_2_GATE = Gate.STRICT;  // 3단계(서버 간 전파) 완료
+    private static final Gate SCENARIO_3_GATE = Gate.STRICT;  // 3단계(서버 간 전파) 완료 — 종료 메시지가 양쪽 구독자에게 1번씩
     private static final Gate SCENARIO_4_GATE = Gate.STRICT;  // 지금도 통과해야 한다
 
     private static final long INCREMENT = 10_000L;
@@ -366,6 +368,26 @@ class MultiServerBidTest extends RedisTestSupport {
         line("  " + perServer.toString().trim());
         boolean allReceived = subscribers.stream().allMatch(s -> s.bidUpdatePrices().size() == bids);
         checkTarget(SCENARIO_2_GATE, allReceived, "모든 구독자가 " + bids + "건 전부 수신", "3단계 서버 간 전파");
+
+        // ── 서버 간 전파 STRICT 검사 (3단계) ──
+        // [왜] 양쪽 서버 입찰을 모든 구독자가 받는지, 같은 서버발 메시지끼리의 순서, 최종 버전의 가격을 본다.
+        //   B 구독자가 받은 A발 메시지는 Redis로 중계된 JSON이므로, price/version 일치는 중계본이 로컬본과 같다는 증거다.
+        // [왜 전역 순서 미검사] 서버를 넘는 순서는 설계상 보장하지 않는다(spec 4-1).
+        if (SCENARIO_2_GATE == Gate.STRICT) {
+            List<Long> allPrices = new ArrayList<>(pricesViaA);
+            allPrices.addAll(pricesViaB);
+            for (Subscriber s : subscribers) {
+                List<Long> got = s.bidUpdatePrices();
+                assertThat(new HashSet<>(got)).as("%s 구독자는 양쪽 서버의 입찰을 모두 받는다", s.server())
+                        .isEqualTo(new HashSet<>(allPrices));
+                assertThat(got.stream().filter(pricesViaA::contains).toList()).as("A발 메시지끼리는 입찰 순서대로").isSorted();
+                assertThat(got.stream().filter(pricesViaB::contains).toList()).as("B발 메시지끼리는 입찰 순서대로").isSorted();
+                ReceivedBid newest = s.bidUpdates().stream().max(comparingInt(ReceivedBid::version)).orElseThrow();
+                assertThat(newest.price()).as("%s 구독자: 버전이 가장 높은 메시지 = 마지막 입찰가", s.server())
+                        .isEqualTo(20_000L + (bids - 1) * INCREMENT);
+            }
+            line("  서버 간 전파 STRICT OK — 전원이 양쪽 서버 입찰 " + bids + "건 수신, 서버별 순서 유지, 최종 버전 가격 일치");
+        }
     }
 
     /**
