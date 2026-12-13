@@ -64,6 +64,9 @@ public class AuctionCloser {
         // 경매 도메인이 판단한다: 입찰 있으면 PAYMENT_PENDING + winner 기록, 없으면 ENDED.
         // save() 호출이 없는 것은 의도적 — auction은 영속 상태라 dirty checking이 커밋 시 UPDATE를 만든다.
         auction.close(highest, now);
+        // [왜 flush] 메시지에 커밋될 version을 담기 위해서다. flush 전에는 엔티티 version이 아직 옛 값이다.
+        //   flush로 UPDATE가 이 트랜잭션 안에서 실행되고 version이 1 오른다. 커밋 시점에 더 쓸 게 없어 그 값이 그대로 커밋된다.
+        auctionRepository.flush();
 
         // 낙찰자는 내부 PK가 아니라 publicId로 내보낸다(외부 식별자 노출 원칙).
         String winnerPublicId = (auction.getWinnerUserId() == null)
@@ -72,6 +75,6 @@ public class AuctionCloser {
 
         return new CloseResult(
                 auction.getPublicId(),
-                AuctionEndedMessage.of(auction.getCurrentPrice(), winnerPublicId));
+                AuctionEndedMessage.of(auction.getCurrentPrice(), winnerPublicId, auction.getVersion()));
     }
 }

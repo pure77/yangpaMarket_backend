@@ -28,7 +28,8 @@ public record AuctionDetailResponse(
         String status,             // 상태 문자열
         String category,           // 카테고리 문자열
         String condition,          // 상품 상태 문자열
-        Seller seller              // 판매자 요약 정보(아래 중첩 record)
+        Seller seller,             // 판매자 요약 정보(아래 중첩 record)
+        Integer version            // Auction.version(커밋된 값). 프론트가 오래된 데이터를 버리는 기준(spec 5-1)
 ) {
 
     /**
@@ -70,7 +71,8 @@ public record AuctionDetailResponse(
                         seller.getPublicId(),
                         seller.getNickname(),
                         seller.getProfileImageUrl()
-                )
+                ),
+                auction.getVersion()
         );
     }
 }

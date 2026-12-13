@@ -146,7 +146,8 @@ public class BidService {
                 //   → 외부 브로커(RabbitMQ 등)로 전환하면 이 판단을 다시 해야 한다(네트워크 I/O가 됨).
                 messagingTemplate.convertAndSend(
                         "/topic/auction/" + auctionPublicId,
-                        BidUpdateMessage.of(p.currentPrice(), p.bidCount(), p.remainingTime(), maskedBidder));
+                        BidUpdateMessage.of(p.currentPrice(), p.bidCount(), p.remainingTime(), maskedBidder,
+                                p.version(), p.bidPublicId(), p.createdAt()));
                 return p;
             });
         } catch (OptimisticLockingFailureException e) {
@@ -159,7 +160,8 @@ public class BidService {
         }
 
         return BidResponse.of(
-                placed.bidPublicId(), placed.amount(), placed.currentPrice(), placed.bidCount(), placed.createdAt());
+                placed.bidPublicId(), placed.amount(), placed.currentPrice(), placed.bidCount(), placed.createdAt(),
+                placed.version());
     }
 
     /**
@@ -182,6 +184,9 @@ public class BidService {
         //   가격/카운트 갱신(placeBid) → INSERT로 PK 생성(save) → 그 PK를 경매에 반영(assignHighestBid).
         Bid bid = bidRepository.save(Bid.create(auctionId, bidderUserId, amount, now));
         auction.assignHighestBid(bid.getId());
+        // [왜 flush] 메시지·응답에 커밋될 version을 담기 위해서다. flush 전에는 엔티티 version이 아직 옛 값이다.
+        //   flush로 UPDATE가 이 트랜잭션 안에서 실행되고 version이 1 오른다. 커밋 시점에 더 쓸 게 없어 정확히 1만 오른다.
+        auctionRepository.flush();
         // auctionRepository.save(auction)이 없는 것도 의도적 — auction은 영속 상태라
         // JPA dirty checking이 커밋 시점에 UPDATE를 자동 생성한다.
 
@@ -191,7 +196,7 @@ public class BidService {
                 auction.getCurrentPrice(), auction.getMinimumBidIncrement(), auction.getSellerUserId(), auction.getEndAt());
         return new PlacedBid(
                 bid.getPublicId(), amount, auction.getCurrentPrice(), auction.getBidCount(), bid.getCreatedAt(), remaining,
-                priceSnapshot);
+                priceSnapshot, auction.getVersion());
     }
 
     /**
@@ -230,6 +235,6 @@ public class BidService {
      */
     private record PlacedBid(
             String bidPublicId, long amount, long currentPrice, int bidCount, LocalDateTime createdAt, long remainingTime,
-            BidPriceSnapshot priceSnapshot) {
+            BidPriceSnapshot priceSnapshot, int version) {
     }
 }
