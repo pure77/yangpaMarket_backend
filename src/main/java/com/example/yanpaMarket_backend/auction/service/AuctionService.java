@@ -183,6 +183,11 @@ public class AuctionService {
         auction.assignPrimaryImage(null);
         attachImages(auction, request.imageIds());
 
+        // [왜 flush] 응답에 커밋될 version을 담기 위해서다. 위 flush 이후에도 assignPrimaryImage가 경매를 다시 바꿔
+        //   커밋 시점에 UPDATE가 한 번 더 나가면 version이 1 더 오른다. 마지막 쓰기 뒤에 flush해 version을 확정한다.
+        //   (아래 이미지 조회 쿼리의 자동 flush에 우연히 기대지 않는다.)
+        auctionRepository.flush();
+
         User refreshedSeller = userRepository.findById(auction.getSellerUserId()).orElseThrow();
         // 수정은 입찰 0건(미낙찰) 경매에서만 가능하므로 낙찰자는 항상 null
         return AuctionDetailResponse.from(

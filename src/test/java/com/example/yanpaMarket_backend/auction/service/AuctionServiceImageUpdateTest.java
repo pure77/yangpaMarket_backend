@@ -9,6 +9,7 @@ import com.example.yanpaMarket_backend.auction.dto.AuctionCreateRequest;
 import com.example.yanpaMarket_backend.auction.dto.AuctionCreateResponse;
 import com.example.yanpaMarket_backend.auction.dto.AuctionDetailResponse;
 import com.example.yanpaMarket_backend.auction.dto.AuctionUpdateRequest;
+import com.example.yanpaMarket_backend.auction.repository.AuctionRepository;
 import com.example.yanpaMarket_backend.common.util.PublicIdGenerator;
 import com.example.yanpaMarket_backend.image.domain.Image;
 import com.example.yanpaMarket_backend.image.domain.ImageStatus;
@@ -55,6 +56,8 @@ class AuctionServiceImageUpdateTest {
     private UserRepository userRepository;
     @Autowired
     private ImageRepository imageRepository;
+    @Autowired
+    private AuctionRepository auctionRepository;
 
     private String sellerPublicId; // 각 테스트에서 공통으로 쓰는 판매자 식별자
 
@@ -106,6 +109,26 @@ class AuctionServiceImageUpdateTest {
         assertThatCode(() -> result[0] = auctionService.update(sellerPublicId, auctionId, request))
                 .doesNotThrowAnyException();
         assertThat(result[0].imageIds()).containsExactly(img2);
+    }
+
+    /**
+     * [회귀] 대표 이미지가 바뀌는 수정에서도 응답의 version이 커밋될 DB 값과 같아야 한다.
+     * update()는 중간 flush 뒤에 assignPrimaryImage로 경매를 다시 변경하므로, 응답 직전에 flush하지 않으면
+     * 응답 version이 DB보다 1 낮다. 응답을 받은 뒤 남은 변경을 flush해도 version이 더 오르지 않아야 한다.
+     */
+    @Test
+    void 대표이미지가_바뀌는_수정의_응답_version은_DB_version과_같다() {
+        String img1 = saveImage();
+        String img2 = saveImage();
+        String img3 = saveImage();
+        String auctionId = createAuction(List.of(img1, img2));
+
+        AuctionDetailResponse response = auctionService.update(
+                sellerPublicId, auctionId, updateRequestWithImages(List.of(img3, img1)));
+
+        auctionRepository.flush(); // 아직 쓰이지 않은 변경이 남아 있으면 여기서 version이 더 오른다
+        int dbVersion = auctionRepository.findByPublicId(auctionId).orElseThrow().getVersion();
+        assertThat(response.version()).isEqualTo(dbVersion);
     }
 
     // === 테스트 헬퍼 ===
