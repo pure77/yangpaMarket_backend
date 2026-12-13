@@ -50,6 +50,7 @@ class AuctionVersionTest {
     @Autowired UserRepository userRepository;
     @Autowired AuctionRepository auctionRepository;
     @Autowired BidRepository bidRepository;
+    @Autowired AuctionService auctionService;
 
     @MockitoSpyBean SimpMessagingTemplate messagingTemplate;
 
@@ -59,6 +60,7 @@ class AuctionVersionTest {
     private String auctionPublicId;
     private String bidder1;
     private String bidder2;
+    private final List<Long> createdUserIds = new ArrayList<>();
 
     @BeforeEach
     void setUp() {
@@ -69,9 +71,10 @@ class AuctionVersionTest {
             return null;
         }).when(messagingTemplate).convertAndSend(anyString(), any(Object.class));
 
-        User seller = userRepository.save(user("s-ver@y.com", "010-8000-0000"));
-        bidder1 = userRepository.save(user("b1-ver@y.com", "010-8000-0001")).getPublicId();
-        bidder2 = userRepository.save(user("b2-ver@y.com", "010-8000-0002")).getPublicId();
+        createdUserIds.clear();
+        User seller = saveUser(user("s-ver@y.com", "010-8000-0000"));
+        bidder1 = saveUser(user("b1-ver@y.com", "010-8000-0001")).getPublicId();
+        bidder2 = saveUser(user("b2-ver@y.com", "010-8000-0002")).getPublicId();
 
         LocalDateTime now = LocalDateTime.now();
         Auction auction = auctionRepository.save(Auction.builder()
@@ -87,9 +90,11 @@ class AuctionVersionTest {
 
     @AfterEach
     void tearDown() {
-        bidRepository.deleteAll();
-        auctionRepository.deleteAll();
-        userRepository.deleteAll();
+        // 이 테스트가 만든 행만 FK 순서(입찰 → 경매 → 사용자)대로 지운다.
+        bidRepository.deleteAll(bidRepository.findAll().stream()
+                .filter(b -> b.getAuctionId().equals(auctionId)).toList());
+        auctionRepository.deleteById(auctionId);
+        userRepository.deleteAllById(createdUserIds);
     }
 
     @Test
@@ -118,9 +123,12 @@ class AuctionVersionTest {
         // endAt(1시간 뒤)을 지난 시각으로 종료를 돌린다.
         List<CloseResult> results = closeService.closeExpiredWithDestination(LocalDateTime.now().plusHours(2));
 
-        assertThat(results).hasSize(1);
+        // 다른 테스트가 남긴 만료 경매가 섞일 수 있으니 이 테스트의 경매 결과만 고른다.
+        List<CloseResult> mine = results.stream()
+                .filter(r -> r.auctionPublicId().equals(auctionPublicId)).toList();
+        assertThat(mine).hasSize(1);
         int dbVersion = auctionRepository.findById(auctionId).orElseThrow().getVersion();
-        assertThat(results.get(0).message().version()).isEqualTo(dbVersion).isEqualTo(vBeforeClose + 1);
+        assertThat(mine.get(0).message().version()).isEqualTo(dbVersion).isEqualTo(vBeforeClose + 1);
     }
 
     @Test
@@ -128,6 +136,20 @@ class AuctionVersionTest {
         BidResponse r = bidService.placeBid(bidder1, auctionPublicId, new BidRequest(START + INC));
         BidHistoryResponse h = bidService.getBids(auctionPublicId, PageRequest.of(0, 50));
         assertThat(h.content().get(0).bidId()).isEqualTo(r.bidId());
+    }
+
+    @Test
+    void 경매_상세_응답의_version은_커밋된_DB값이다() {
+        bidService.placeBid(bidder1, auctionPublicId, new BidRequest(START + INC));
+        int dbVersion = auctionRepository.findById(auctionId).orElseThrow().getVersion();
+
+        assertThat(auctionService.getDetail(auctionPublicId).version()).isEqualTo(dbVersion);
+    }
+
+    private User saveUser(User u) {
+        User saved = userRepository.save(u);
+        createdUserIds.add(saved.getId());
+        return saved;
     }
 
     private User user(String email, String phone) {

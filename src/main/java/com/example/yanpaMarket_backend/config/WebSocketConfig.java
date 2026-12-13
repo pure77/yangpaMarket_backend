@@ -38,7 +38,7 @@ import org.springframework.web.socket.config.annotation.WebSocketMessageBrokerCo
 //        StompSubProtocolHandler(WebSocket 프레임 ↔ STOMP 프레임 변환),
 //        SimpAnnotationMethodMessageHandler(@MessageMapping 라우팅),
 //        SimpleBrokerMessageHandler(구독자 관리 + fan-out),
-//        그리고 BidService가 주입받아 쓰는 SimpMessagingTemplate 빈(AuctionBroadcaster가 주입받는다).
+//        그리고 SimpMessagingTemplate 빈(AuctionBroadcaster가 주입받아 로컬 전송에 쓴다).
 // [주의] 이 줄을 지우면 SimpMessagingTemplate 빈이 사라져 AuctionBroadcaster 주입 실패 → 부팅 자체가 안 된다.
 @EnableWebSocketMessageBroker
 // [왜 이 인터페이스를 구현하나]
@@ -114,8 +114,11 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
         //          SimpleBroker는 그대로 두고, 다른 서버가 보낸 메시지를 각 서버가 자기 구독자에게 다시 뿌린다.
         //        [남은 한계] 보관·재전송·ack는 여전히 없다. 끊긴 동안 놓친 메시지는 서버가 되살려주지 않고,
         //          프론트의 마감 확인·버전 검사(spec 5장)가 REST 재조회로 화면을 회복한다.
-        //        [setPreservePublishOrder] 켜지 않았다. 순서 테스트(Task 2)에서 수신 순서가 유지됐고,
-        //          어긋나도 프론트가 version으로 옛 메시지를 버린다(spec 4-5).
+        //        [setPreservePublishOrder] 켜지 않았다. clientOutboundChannel의 스레드 풀이 한 세션에게 가는
+        //          메시지 순서를 뒤바꿀 수 있지만, 설계상 이를 받아들인다: 프론트가 version 비교로 순서를
+        //          복원한다(spec 4-1). 정상 전달의 근거는 MultiServerBidTest 상황 2다.
+        //          (Task 2 순서 테스트는 SimpMessageSendingOperations를 목으로 대체해 SimpleBroker·
+        //          clientOutboundChannel을 거치지 않으므로 순서 보장의 증거가 아니다.)
         registry.enableSimpleBroker("/topic");
 
         // [무엇] 클라이언트가 SEND한 메시지 중 /app 으로 시작하는 것은 브로커로 직행시키지 않고

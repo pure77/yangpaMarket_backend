@@ -75,7 +75,7 @@ public class BidService {
     //     @ConditionalOnSingleCandidate(PlatformTransactionManager.class)
     //     @Bean @ConditionalOnMissingBean TransactionTemplate transactionTemplate(PlatformTransactionManager)
     //   가 선언돼 있다. 즉 직접 조립할 필요가 없어 BidController와 동일하게
-    //   @RequiredArgsConstructor로 주입만 받는다. (SimpMessagingTemplate과 같은 상황)
+    //   @RequiredArgsConstructor로 주입만 받는다.
     // [조건] 트랜잭션 매니저가 "정확히 하나"일 때만 자동 등록된다. DB를 2개 이상 써서
     //   매니저가 여러 개가 되면 이 자동 설정이 꺼지므로 @Bean으로 직접 만들거나 @Qualifier로 지정할 것.
     private final TransactionTemplate transactionTemplate;
